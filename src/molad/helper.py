@@ -1,9 +1,7 @@
 import datetime
 import math
 import hdate
-from hdate import Location
-import hdate.htables
-import hdate.converters
+from hdate import Location, Months, HebrewDate
 
 class Molad:
     def __init__(self, day, hours, minutes, am_or_pm, chalakim, friendly):
@@ -29,11 +27,37 @@ class MoladDetails:
         self.rosh_chodesh = rosh_chodesh
 
 class MoladHelper:
+    # Month numbering: TISHREI=1, MARCHESHVAN=2, KISLEV=3, TEVET=4, SHVAT=5,
+    #                  ADAR=6, ADAR_I=7, ADAR_II=8, NISAN=9, IYYAR=10, SIVAN=11, 
+    #                  TAMMUZ=12, AV=13, ELUL=14
 
     config = None
 
     def __init__(self, config):
         self.config = config
+    
+    def _get_molad_month_index(self, hdate_month, is_leap):
+        """Convert hdate month to molad calculation index (0-based from Tishrei).
+        
+        Molad calculations count months from Tishrei:
+        Non-leap: Tishrei=0, Cheshvan=1, Kislev=2, Tevet=3, Shevat=4, Adar=5,
+                  Nisan=6, Iyar=7, Sivan=8, Tammuz=9, Av=10, Elul=11
+        Leap:     Tishrei=0, Cheshvan=1, Kislev=2, Tevet=3, Shevat=4, Adar I=5, Adar II=6,
+                  Nisan=7, Iyar=8, Sivan=9, Tammuz=10, Av=11, Elul=12
+        """
+        if hdate_month <= 5:  # TISHREI(1) through SHVAT(5)
+            return hdate_month - 1
+        elif hdate_month == 6:  # ADAR (non-leap year)
+            return 5
+        elif hdate_month == 7:  # ADAR_I (leap year)
+            return 5
+        elif hdate_month == 8:  # ADAR_II (leap year)
+            return 6
+        else:  # NISAN(9) through ELUL(14)
+            # In non-leap: NISAN=6, IYYAR=7, SIVAN=8, TAMMUZ=9, AV=10, ELUL=11
+            # In leap: NISAN=7, IYYAR=8, SIVAN=9, TAMMUZ=10, AV=11, ELUL=12
+            offset = 7 if is_leap else 6
+            return hdate_month - 9 + offset
 
     def sumup(self, multipliers) -> Molad:
         shifts = [
@@ -156,24 +180,18 @@ class MoladHelper:
             friendly = friendly,
         )
 
-    def get_actual_molad(self, date) -> Molad:  # load this year into multipliers
-        d = self.get_next_numeric_month_year(date)
-        year = d["year"]
-        month = d["month"]
+    def get_actual_molad(self, date) -> Molad:
+        """Calculate the molad for the next month."""
+        next_month_data = self.get_next_month(date)
+        year = next_month_data["year"]
+        month = next_month_data["month"]  # hdate month value
 
         guachadazat = [3, 6, 8, 11, 14, 17, 19]
         cycles = math.floor(year / 19)  # 19-year cycles
         yrs = year % 19  # leftover years
         isleap = yrs in guachadazat  # is this year a leap year?
 
-        # Move Adar back into middle of year for leap years
-        if isleap:
-            if month == 13:
-                month = 6
-            elif month == 14:
-                month = 7
-            elif month > 6:
-                month = month + 1
+        molad_month = self._get_molad_month_index(month, isleap)
 
         regular = 0
         leap = 0
@@ -184,51 +202,53 @@ class MoladHelper:
             else:
                 regular = regular + 1
 
-        # okay, set various multiplies
-        multipliers = []
-        multipliers.append(1)
-        multipliers.append(cycles)
-        multipliers.append(regular)
-        multipliers.append(leap)
-        multipliers.append(
-            month - 1
-        )  # for the beginning of the month, so Tishrei is 0, etc.
+        multipliers = [1, cycles, regular, leap, molad_month]
 
         return self.sumup(multipliers)
 
-    def get_numeric_month_year(self, date):
-        j = hdate.converters.gdate_to_jdn(date)
-        h = hdate.converters.jdn_to_hdate(j)
-        m = hdate.htables.Months(h.month).value
-
+    def get_hebrew_date(self, date):
+        """Convert Gregorian date to Hebrew date information."""
+        h = HebrewDate.from_gdate(date)
         return {
             "year": h.year,
-            "month": m,
+            "month": h.month.value,
+            "day": h.day,
         }
 
-    def get_next_numeric_month_year(self, date):
-        d = self.get_numeric_month_year(date)
-        year = d["year"]
-        month = d["month"] 
-
-        # Tishrei = 12 
-        if month == 12:
+    def get_next_month(self, date):
+        """Get the next Hebrew month."""
+        h = HebrewDate.from_gdate(date)
+        year = h.year
+        month = h.month.value
+        
+        if month == 14:  # ELUL -> TISHREI of next year
             month = 1
             year = year + 1
-        # Adar II = 14, Next Month is Nissan = 7
-        if month == 14:
-            month = 7
+        elif month == 6:  # ADAR (non-leap year) -> NISAN
+            month = 9
+        elif month == 5:  # SHVAT
+            # Check if THIS year is a leap year to determine next month
+            is_leap = HebrewDate(year, 1, 1).is_leap_year()
+            # In leap year: SHVAT -> ADAR_I
+            # In non-leap: SHVAT -> ADAR
+            month = 7 if is_leap else 6
         else:
             month = month + 1
 
         return {"year": year, "month": month}
 
-    def get_gdate(self, numeric_date, day):
-        hebrew_date = hdate.HebrewDate(numeric_date["year"], numeric_date["month"], day)
-        jdn_date = hdate.converters.hdate_to_jdn(hebrew_date)
-        gdate = hdate.converters.jdn_to_gdate(jdn_date)
-
-        return gdate;
+    def get_gdate(self, hebrew_date_dict, day):
+        """Convert Hebrew date to Gregorian date."""
+        month = hebrew_date_dict["month"]
+        year = hebrew_date_dict["year"]
+        
+        # Validate day is within month's range
+        temp_date = HebrewDate(year, month, 1)
+        max_days = temp_date.days_in_month(Months(month))
+        actual_day = min(day, max_days)
+        
+        hebrew_date = HebrewDate(year, month, actual_day)
+        return hebrew_date.to_gdate()
 
     def get_day_of_week(self, gdate):
         weekday = gdate.strftime("%A")
@@ -239,10 +259,12 @@ class MoladHelper:
         return weekday
 
     def get_rosh_chodesh_days(self, date) -> RoshChodesh:
-        this_month = self.get_numeric_month_year(date)
-        next_month = self.get_next_numeric_month_year(date)
+        """Calculate Rosh Chodesh days for the upcoming month."""
+        this_month = self.get_hebrew_date(date)
+        next_month = self.get_next_month(date)
 
-        next_month_name = hdate.htables.MONTHS[next_month["month"] - 1][False]
+        # Format month name for display
+        next_month_name = self._format_month_name(next_month["month"])
 
         # no Rosh Chodesh Tishrei
         if next_month["month"] == 1:
@@ -253,30 +275,52 @@ class MoladHelper:
                 gdays = [],
             )
 
-        gdate_first = self.get_gdate(this_month, 30)
-        gdate_gsecond = self.get_gdate(next_month, 1)
+        # Check if current month has 30 days (determines if Rosh Chodesh is 1 or 2 days)
+        temp_date = HebrewDate(this_month["year"], this_month["month"], 1)
+        days_in_current_month = temp_date.days_in_month(Months(this_month["month"]))
+        
+        gdate_second = self.get_gdate(next_month, 1)
+        second = self.get_day_of_week(gdate_second)
 
-        first = self.get_day_of_week(gdate_first)
-        second = self.get_day_of_week(gdate_gsecond)
-
-
-        if first == second:
+        if days_in_current_month == 30:
+            # Two-day Rosh Chodesh
+            gdate_first = self.get_gdate(this_month, 30)
+            first = self.get_day_of_week(gdate_first)
             return RoshChodesh(
-                month = next_month_name,
-                text = first,
-                days = [first],
-                gdays = [gdate_first],
+                month=next_month_name,
+                text=first + " & " + second,
+                days=[first, second],
+                gdays=[gdate_first, gdate_second],
             )
         else:
+            # One-day Rosh Chodesh
             return RoshChodesh(
-                month = next_month_name,
-                text = first + " & " + second,
-                days = [first, second],
-                gdays = [gdate_first, gdate_gsecond],
+                month=next_month_name,
+                text=second,
+                days=[second],
+                gdays=[gdate_second],
             )
+    
+    def _format_month_name(self, month_value):
+        """Format month name from Months enum value for display."""
+        month_enum = Months(month_value)
+        month_name = month_enum.name.replace('_', ' ').title()
+        
+        # Apply special formatting rules
+        month_name = month_name.replace(' Ii', ' II')
+        
+        # Handle specific month name conversions
+        name_mapping = {
+            'Marcheshvan': 'Cheshvan',
+            'Shvat': 'Shevat',
+            'Iyyar': 'Iyar',
+            'Nisan': 'Nissan',
+        }
+        
+        return name_mapping.get(month_name, month_name)
 
     def get_shabbos_mevorchim_english_date(self, date):
-        this_month = self.get_numeric_month_year(date)
+        this_month = self.get_hebrew_date(date)
         gdate = self.get_gdate(this_month, 30)
 
         idx = (gdate.weekday() + 1) % 7
@@ -286,27 +330,31 @@ class MoladHelper:
     
     def get_shabbos_mevorchim_hebrew_day_of_month(self, date):
         gdate = self.get_shabbos_mevorchim_english_date(date)
-        j = hdate.converters.gdate_to_jdn(gdate)
-        h = hdate.converters.jdn_to_hdate(j)
+        h = HebrewDate.from_gdate(gdate)
         return h.day
     
     def is_shabbos_mevorchim(self, date) -> bool:
+        """Check if the given date/time is Shabbos Mevorchim."""
         loc = self.get_current_location()
-        j = hdate.converters.gdate_to_jdn(date)
-        h = hdate.converters.jdn_to_hdate(j)
+        
+        # Get Hebrew date and adjust for sunset
+        h = HebrewDate.from_gdate(date)
         hd = h.day
-        z = hdate.Zmanim(date=date, location=loc, hebrew=False)
+        z = hdate.Zmanim(date=date.date(), location=loc)
 
-        if (z.time > z.zmanim["sunset"]):
+        # Make date timezone-aware for comparison
+        tz = loc.timezone
+        date_aware = date.replace(tzinfo=tz) if date.tzinfo is None else date
+        
+        if date_aware > z.shkia.local:
             hd += 1
+            date = date + datetime.timedelta(days=1)
 
+
+        is_shabbat = hdate.HDateInfo(date=date, diaspora=loc.diaspora).is_shabbat
         sm = self.get_shabbos_mevorchim_hebrew_day_of_month(date)
         
-        return (
-            self.is_actual_shabbat(z)
-            and hd == sm
-            and h.month != hdate.htables.Months.ELUL
-        )
+        return is_shabbat and hd == sm and h.month != Months.ELUL
     
     def is_upcoming_shabbos_mevorchim(self, date) -> bool:
         weekday_sunday_as_zero = (date.weekday() + 1) % 7
@@ -314,19 +362,6 @@ class MoladHelper:
         upcoming_saturday_at_midnight = datetime.datetime.combine(upcoming_saturday, datetime.datetime.min.time())
 
         return self.is_shabbos_mevorchim(upcoming_saturday_at_midnight)
-
-    def is_actual_shabbat(self, z) -> bool:
-        today = hdate.HDate(gdate=z.date, diaspora=z.location.diaspora)
-        tomorrow = hdate.HDate(
-            gdate=z.date + datetime.timedelta(days=1), diaspora=z.location.diaspora
-        )
-
-        if (today.is_shabbat) and (z.havdalah != None) and (z.time < z.havdalah):
-            return True
-        if (tomorrow.is_shabbat) and (z.candle_lighting != None) and (z.time >= z.candle_lighting):
-            return True
-
-        return False
 
     def get_current_location(self) -> Location:
         return Location(

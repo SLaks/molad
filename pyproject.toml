@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 [project]
 name = "molad"
-version = "0.0.10"
+version = "0.0.13"
 authors = [
   { name="Chaim Chaikin", email="molad@chaimchaikin.com" },
 ]
@@ -16,7 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "hdate >= 0.11.1",
+    "hdate >= 1.1.2",
 ]
 [project.urls]
 "Homepage" = "https://github.com/chaimchaikin/molad"
