@@ -1,16 +1,34 @@
 import datetime
-import math
 import hdate
 from hdate import Location, Months, HebrewDate
 
+JEWISH_EPOCH = -1373429  # Rata Die: day 1 = 0001-01-01 Gregorian
+CHALAKIM_PER_MINUTE = 18
+CHALAKIM_PER_HOUR = 1080
+CHALAKIM_PER_DAY = 25920  # 24 * 1080
+CHALAKIM_PER_MONTH = 765433  # (29 * 24 + 12) * 1080 + 793
+CHALAKIM_MOLAD_TOHU = 31524  # 1d 5h 204p from Sunday 6pm before BaHaRaD
+# Har Habayis longitude 35.2354° E = 2h 20m 56.496s ahead of UTC
+JERUSALEM_LMT_OFFSET = datetime.timedelta(
+    hours=2, minutes=20, seconds=56, milliseconds=496
+)
+KIDDUSH_LEVANA_EARLIEST_OFFSET = datetime.timedelta(hours=72)
+# Half of a synodic month (29d 12h 793p / 2 = 14d 18h 22m 1.666667s)
+KIDDUSH_LEVANA_LATEST_OFFSET = datetime.timedelta(
+    days=14, hours=18, minutes=22, seconds=1, microseconds=666667
+)
+
+
 class Molad:
-    def __init__(self, day, hours, minutes, am_or_pm, chalakim, friendly):
+    def __init__(self, day, hours, minutes, am_or_pm, chalakim, friendly, timestamp=None):
         self.day = day
         self.hours = hours
         self.minutes = minutes
         self.am_or_pm = am_or_pm
         self.chalakim = chalakim
         self.friendly = friendly
+        self.timestamp = timestamp
+
 
 class RoshChodesh:
     def __init__(self, month, text, days, gdays=None):
@@ -19,12 +37,30 @@ class RoshChodesh:
         self.days = days
         self.gdays = gdays
 
+
+class KiddushLevana:
+    def __init__(self, earliest, latest, can_say, month=None):
+        self.earliest = earliest
+        self.latest = latest
+        self.can_say = can_say
+        self.month = month
+
+
 class MoladDetails:
-    def __init__(self, molad: Molad, is_shabbos_mevorchim : bool, is_upcoming_shabbos_mevorchim : bool, rosh_chodesh: RoshChodesh):
+    def __init__(
+        self,
+        molad: Molad,
+        is_shabbos_mevorchim: bool,
+        is_upcoming_shabbos_mevorchim: bool,
+        rosh_chodesh: RoshChodesh,
+        kiddush_levana: KiddushLevana = None,
+    ):
         self.molad = molad
         self.is_shabbos_mevorchim = is_shabbos_mevorchim
         self.is_upcoming_shabbos_mevorchim = is_upcoming_shabbos_mevorchim
         self.rosh_chodesh = rosh_chodesh
+        self.kiddush_levana = kiddush_levana
+
 
 class MoladHelper:
     # Month numbering: TISHREI=1, MARCHESHVAN=2, KISLEV=3, TEVET=4, SHVAT=5,
@@ -59,152 +95,73 @@ class MoladHelper:
             offset = 7 if is_leap else 6
             return hdate_month - 9 + offset
 
-    def sumup(self, multipliers) -> Molad:
-        shifts = [
-            [2, 5, 204],  # starting point
-            [2, 16, 595],  # 19-year cycle
-            [4, 8, 876],  # regular year
-            [5, 21, 589],  # leap year
-            [1, 12, 793],  # month
-        ]
-        mults = []
-        mults.append(multipliers)
-        out00 = self.multiply_matrix(mults, shifts)  # --> 1x3 triplet
-        out0 = out00[0]
-        out1 = self.carry_and_reduce(out0)  # now need to reduce by carrying
-        out2 = self.convert_to_english(out1)  # convert to English date/time
-        return out2
+    def _get_timezone(self):
+        if self.config and self.config.time_zone:
+            return self.get_current_location().timezone
+        return datetime.timezone.utc
 
-    def multiply_matrix(self, matrix1, matrix2):
-        res = [[0 for x in range(5)] for y in range(5)]
+    def get_molad_for_month(self, year: int, month: int) -> Molad:
+        """Calculate the molad for a specific Hebrew year and hdate month."""
+        is_leap = HebrewDate(year, 1, 1).is_leap_year()
+        molad_month = self._get_molad_month_index(month, is_leap)
 
-        for i in range(len(matrix1)):
-            for j in range(len(matrix2[0])):
-                for k in range(len(matrix2)):
-
-                    # resulted matrix
-                    res[i][j] += matrix1[i][k] * matrix2[k][j]
-
-        return res
-
-    def carry_and_reduce(
-        self, out0
-    ):  # carry properly triple for the molad calculations
-        # 7 days/week, 24 hours/day, 1080 chalakim/hours/day
-        # we don't have to worry about the weeks.
-        xx = out0[2]
-        yy = xx % 1080
-        zz = math.floor(xx / 1080)
-        # chalakim
-        if yy < 0:
-            yy = yy + 1080
-            z = zz - 1
-            # carry up
-
-        out1 = [0, 0, 0]
-        out1[2] = yy
-        xx = out0[1] + zz
-        yy = xx % 24
-        zz = math.floor(xx / 24)
-        # hours
-        if yy < 0:
-            yy = yy + 24
-            zz = zz - 1
-
-        out1[1] = yy
-        xx = out0[0] + zz
-        yy = (xx + 6) % 7 + 1
-        zz = math.floor(xx / 7)
-        # days removing weeks - keep Shabbos=7
-        if yy < 0:
-            yy = yy + 7
-        out1[0] = yy
-        return out1
-
-    def convert_to_english(self, out1) -> Molad:  # convert triple to English time
-        days = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Shabbos",
-        ]
-        day = out1[0]
-        hours = out1[1]
-        # hours are measured from 6 pm of the day before
-        chalakim = out1[2]
-        # 1080/hour, 18/minute, 3+1/3 seconds
-        hours = hours - 6
-        if hours < 0:
-            day = day - 1
-            hours = hours + 24
-            # evening of previous day
-
-        daynm = days[day - 1]
-        pm = "am"
-
-        if hours >= 12:
-            pm = "pm"
-            hours = hours - 12
-
-        minutes = math.floor(chalakim / 18)
-        chalakim = chalakim % 18
-        # left over
-        leng = len(str(minutes))
-        filler = "0" if (leng == 1) else ""
-        # like the 0 in 3:01
-        hours = 12 if (hours == 0) else hours
-
-        friendly = (
-            str(daynm)
-            + ", "
-            + str(hours)
-            + ":"
-            + str(filler)
-            + str(minutes)
-            + " "
-            + str(pm)
-            + " and "
-            + str(chalakim)
-            + " chalakim"
+        months_elapsed = (
+            235 * ((year - 1) // 19)
+            + 12 * ((year - 1) % 19)
+            + (7 * ((year - 1) % 19) + 1) // 19
+            + molad_month
         )
+        total_chalakim = CHALAKIM_MOLAD_TOHU + CHALAKIM_PER_MONTH * months_elapsed
+        conjunction_day = total_chalakim // CHALAKIM_PER_DAY
+        remaining = total_chalakim % CHALAKIM_PER_DAY
+        abs_date = conjunction_day + JEWISH_EPOCH
+
+        molad_hour = remaining // CHALAKIM_PER_HOUR
+        remaining %= CHALAKIM_PER_HOUR
+        minutes = remaining // CHALAKIM_PER_MINUTE
+        chalakim = remaining % CHALAKIM_PER_MINUTE
+
+        # Jewish day starts at 6 pm
+        if molad_hour >= 6:
+            abs_date += 1
+        hour_24 = (molad_hour + 18) % 24
+
+        gdate = datetime.date.fromordinal(abs_date)
+        daynm = self.get_day_of_week(gdate)
+        pm = "pm" if hour_24 >= 12 else "am"
+        hours = hour_24 % 12 or 12
+        friendly = f"{daynm}, {hours}:{minutes:02d} {pm} and {chalakim} chalakim"
+
+        dt_lmt = (
+            datetime.datetime(
+                gdate.year,
+                gdate.month,
+                gdate.day,
+                hour_24,
+                minutes,
+                tzinfo=datetime.timezone.utc,
+            )
+            + datetime.timedelta(microseconds=round(chalakim * 10_000_000 / 3))
+        )
+        dt_utc = dt_lmt - JERUSALEM_LMT_OFFSET
+        timestamp = dt_utc.astimezone(self._get_timezone())
 
         return Molad(
-            day = daynm,
-            hours = hours,
-            minutes = minutes,
-            am_or_pm = pm,
-            chalakim =  chalakim,
-            friendly = friendly,
+            day=daynm,
+            hours=hours,
+            minutes=minutes,
+            am_or_pm=pm,
+            chalakim=chalakim,
+            friendly=friendly,
+            timestamp=timestamp,
         )
 
     def get_actual_molad(self, date) -> Molad:
         """Calculate the molad for the next month."""
         next_month_data = self.get_next_month(date)
-        year = next_month_data["year"]
-        month = next_month_data["month"]  # hdate month value
-
-        guachadazat = [3, 6, 8, 11, 14, 17, 19]
-        cycles = math.floor(year / 19)  # 19-year cycles
-        yrs = year % 19  # leftover years
-        isleap = yrs in guachadazat  # is this year a leap year?
-
-        molad_month = self._get_molad_month_index(month, isleap)
-
-        regular = 0
-        leap = 0
-
-        for ii in range(yrs - 1):  # for years _prior_ to this one
-            if (ii + 1) in guachadazat:
-                leap = leap + 1
-            else:
-                regular = regular + 1
-
-        multipliers = [1, cycles, regular, leap, molad_month]
-
-        return self.sumup(multipliers)
+        return self.get_molad_for_month(
+            next_month_data["year"], next_month_data["month"]
+        )
 
     def get_hebrew_date(self, date):
         """Convert Gregorian date to Hebrew date information."""
@@ -371,10 +328,59 @@ class MoladHelper:
             diaspora=True,
         )
 
+    def get_kiddush_levana(self, date) -> KiddushLevana:
+        """Calculate the Kiddush Levana window (earliest, latest, and whether it can be said)."""
+        tz = self._get_timezone()
+        if not isinstance(date, datetime.datetime):
+            date_aware = datetime.datetime.combine(date, datetime.time.min, tzinfo=tz)
+        elif date.tzinfo is None:
+            date_aware = date.replace(tzinfo=tz)
+        else:
+            date_aware = date
+
+        local_date = date_aware.astimezone(tz).date()
+        this_month = self.get_hebrew_date(local_date)
+        molad_this = self.get_molad_for_month(this_month["year"], this_month["month"])
+        molad_this_utc = molad_this.timestamp.astimezone(datetime.timezone.utc)
+        latest_this_utc = molad_this_utc + KIDDUSH_LEVANA_LATEST_OFFSET
+
+        if date_aware <= latest_this_utc:
+            earliest = (molad_this_utc + KIDDUSH_LEVANA_EARLIEST_OFFSET).astimezone(tz)
+            latest = latest_this_utc.astimezone(tz)
+            month_name = self._format_month_name(this_month["month"])
+        else:
+            next_month = self.get_next_month(local_date)
+            molad_next = self.get_molad_for_month(
+                next_month["year"], next_month["month"]
+            )
+            molad_next_utc = molad_next.timestamp.astimezone(datetime.timezone.utc)
+            earliest = (molad_next_utc + KIDDUSH_LEVANA_EARLIEST_OFFSET).astimezone(tz)
+            latest = (molad_next_utc + KIDDUSH_LEVANA_LATEST_OFFSET).astimezone(tz)
+            month_name = self._format_month_name(next_month["month"])
+
+        can_say = earliest <= date_aware <= latest
+        return KiddushLevana(
+            earliest=earliest,
+            latest=latest,
+            can_say=can_say,
+            month=month_name,
+        )
+
+    def can_say_kiddush_levana(self, date) -> bool:
+        """Return True if Kiddush Levana can be said at the given date/time."""
+        return self.get_kiddush_levana(date).can_say
+
     def get_molad(self, date) -> MoladDetails:
         molad = self.get_actual_molad(date)
         is_shabbos_mevorchim = self.is_shabbos_mevorchim(date)
         is_upcoming_shabbos_mevorchim = self.is_upcoming_shabbos_mevorchim(date)
         rosh_chodesh = self.get_rosh_chodesh_days(date)
+        kiddush_levana = self.get_kiddush_levana(date)
 
-        return MoladDetails(molad, is_shabbos_mevorchim, is_upcoming_shabbos_mevorchim, rosh_chodesh)
+        return MoladDetails(
+            molad,
+            is_shabbos_mevorchim,
+            is_upcoming_shabbos_mevorchim,
+            rosh_chodesh,
+            kiddush_levana,
+        )
