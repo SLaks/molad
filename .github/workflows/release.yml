@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VERSION="${{ inputs.version }}"
+          else
+            RAW_VERSION="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${RAW_VERSION#v}"
+          TAG="v${VERSION}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Error: tag ${TAG} already exists" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip build pytest hdate==1.1.2
+
+      - name: Update or verify pyproject.toml version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            python scripts/release.py --version "${{ steps.version.outputs.version }}"
+          else
+            python scripts/release.py --version "${{ steps.version.outputs.version }}" --check
+          fi
+
+      - name: Run unit tests
+        run: |
+          pip install --no-deps -e .
+          pytest -v
+
+      - name: Build distribution artifacts
+        run: |
+          rm -rf build_dist
+          python -m build --outdir build_dist
+
+      - name: Smoke-test built wheel
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --quiet "build_dist/molad-${VERSION}-py3-none-any.whl"
+          /tmp/smoke-venv/bin/python - <<EOF
+          import datetime
+          from importlib.metadata import version
+          from types import SimpleNamespace
+          from molad.helper import MoladHelper
+
+          assert version("molad") == "${VERSION}", version("molad")
+          mh = MoladHelper(
+              SimpleNamespace(latitude=40.7128, longitude=-74.0060, time_zone="America/New_York")
+          )
+          details = mh.get_molad(datetime.datetime(2024, 4, 15, 21, 0))
+          assert details.molad.timestamp is not None
+          assert details.kiddush_levana.can_say is True
+          print("Wheel smoke test passed:", details.molad.timestamp.isoformat())
+          EOF
+
+      - name: Commit version bump and push tag
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet pyproject.toml; then
+            git add pyproject.toml
+            git commit -m "Release ${TAG}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="${{ steps.version.outputs.tag }}"
+          gh release create "${TAG}" \
+            "build_dist/molad-${VERSION}-py3-none-any.whl" \
+            "build_dist/molad-${VERSION}.tar.gz" \
+            --title "${TAG}" \
+            --generate-notes
